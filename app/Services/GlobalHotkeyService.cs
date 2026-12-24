@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 
 namespace SoundboardLab.Services;
@@ -16,28 +15,37 @@ public sealed class HotkeyOptions
     public HotkeyConflictPolicy ConflictPolicy { get; set; } = HotkeyConflictPolicy.Reject;
 }
 
+// Hooks run on their own thread; configuration, capture and lookups come from the
+// UI thread. stateGate guards the input state and orders press/release actions, so
+// Triggered, Error and capture handlers run on the hook thread while it is held.
+// They must queue their work and return, never wait for another thread.
 public sealed class GlobalHotkeyService : IDisposable
 {
-    private delegate nint HookProc(int code, nint wParam, nint lParam);
-    private readonly HookProc keyboardProc, mouseProc;
+    private sealed record BindingTable(Dictionary<string,HotkeyBinding> Bindings,Dictionary<string,HotkeyBinding> Sequences,HotkeyOptions Options);
+    private readonly object stateGate=new(),hookGate=new();
+    private readonly LowLevelHookThread.HookProc keyboardProc, mouseProc;
     private readonly Func<int,bool> keyHeld;
-    private readonly Dictionary<string,HotkeyBinding> sequences=new(StringComparer.OrdinalIgnoreCase);
+    // Replaced as a whole under stateGate and never modified afterwards, so the
+    // UI can resolve shortcuts without making the hook thread wait.
+    private volatile BindingTable table=new(new(StringComparer.OrdinalIgnoreCase),new(StringComparer.OrdinalIgnoreCase),new());
+    private Dictionary<string,HotkeyBinding> bindings=>table.Bindings;
+    private Dictionary<string,HotkeyBinding> sequences=>table.Sequences;
+    private HotkeyOptions options=>table.Options;
     private int sequenceFlags;
-    private readonly Dictionary<string, HotkeyBinding> bindings = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<int> pressed = [];
     private readonly HashSet<int> playbackTriggers = [];
     private readonly Dictionary<int,(string Action,int Modifiers)> heldActions=[];
-    private HotkeyOptions options = new();
-    private nint keyboardHook, mouseHook;
+    private volatile LowLevelHookThread? hookThread;
     private string sequence = "";
-    private Func<HotkeyInput, bool>? capture;
+    private volatile Func<HotkeyInput, bool>? capture;
     private readonly HashSet<int> capturedKeys = [];
     public event Action<string>? Triggered;
     public event Action<Exception>? Error;
     public IReadOnlyList<HotkeyBinding> Bindings=>bindings.Values.Concat(sequences.Values).ToArray();
     public string? ResolveAction(string gesture,bool sequence=false){var source=sequence?sequences:bindings;string normalized=NormalizeGesture(gesture);if(!options.AllowLeftRightModifiers)foreach(var modifier in new[]{"Ctrl","Shift","Alt","Win"})normalized=normalized.Replace("R"+modifier+"+",modifier+"+",StringComparison.OrdinalIgnoreCase);return source.TryGetValue(normalized,out var binding)&&CanDispatch(binding.Action)?binding.Action:null;}
     public bool BlocksLocalShortcut(string gesture)=>options.SuppressMatchingKeys&&!string.IsNullOrWhiteSpace(gesture)&&ResolveAction(gesture) is not null;
-    public bool IsStarted => keyboardHook != 0;
+    public bool IsStarted => hookThread is not null;
+    internal int? HookThreadId => hookThread?.ManagedThreadId;
     public GlobalHotkeyService() : this(key=>(GetAsyncKeyState(key)&0x8000)!=0) { }
     internal GlobalHotkeyService(Func<int,bool> keyHeld) { this.keyHeld=keyHeld;keyboardProc = Keyboard; mouseProc = Mouse; }
     public void Configure(IEnumerable<HotkeyBinding> definitions, HotkeyOptions? settings = null)
@@ -62,16 +70,11 @@ public sealed class GlobalHotkeyService : IDisposable
             if (string.IsNullOrWhiteSpace(definition.Action)) throw new ArgumentException("Hotkey action cannot be empty.");
             destination[gesture] = definition with {Gesture=gesture,IsSequence=isSequence};
         }
-        ReleaseHeldActions();bindings.Clear(); foreach (var pair in next) bindings.Add(pair.Key, pair.Value); options = settings;sequences.Clear();foreach(var pair in nextSequences)sequences.Add(pair.Key,pair.Value);
+        lock(stateGate){ReleaseHeldActions();table=new(next,nextSequences,settings);}
     }
     public void Start()
     {
-        if (IsStarted) return;
-        nint module = GetModuleHandle(null);
-        keyboardHook = SetWindowsHookEx(13, keyboardProc, module, 0);
-        if (keyboardHook == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot install keyboard hook.");
-        mouseHook = SetWindowsHookEx(14, mouseProc, module, 0);
-        if (mouseHook == 0) { int error = Marshal.GetLastWin32Error(); Dispose(); throw new Win32Exception(error, "Cannot install mouse hook."); }
+        lock (hookGate) hookThread ??= new(keyboardProc, mouseProc);
     }
     public void Stop() { Dispose(); }
     public IDisposable BeginCapture(Func<HotkeyInput, bool> handler, bool installHooks = true)
@@ -79,9 +82,9 @@ public sealed class GlobalHotkeyService : IDisposable
         if (capture is not null) throw new InvalidOperationException("A hotkey capture is already open.");
         bool started = IsStarted;
         if (installHooks) Start();
-        ReleaseHeldActions();sequence = ""; playbackTriggers.Clear(); capturedKeys.Clear(); capture = handler;
+        lock (stateGate) { ReleaseHeldActions();sequence = ""; playbackTriggers.Clear(); capturedKeys.Clear(); capture = handler; }
         return new CaptureLease(() => {
-            capture = null; capturedKeys.Clear(); sequence = ""; playbackTriggers.Clear(); pressed.Clear();
+            lock (stateGate) { capture = null; capturedKeys.Clear(); sequence = ""; playbackTriggers.Clear(); pressed.Clear(); }
             if (!started) Stop();
         });
     }
@@ -144,12 +147,12 @@ public sealed class GlobalHotkeyService : IDisposable
     }
     private nint Keyboard(int code, nint message, nint data)
     {
-        if (code < 0) return CallNextHookEx(keyboardHook, code, message, data);
+        if (code < 0) return CallNextHookEx(0, code, message, data);
         try {
             var info = Marshal.PtrToStructure<KeyboardData>(data);
             if(ProcessKeyboardMessage((int)message,(int)info.Key,info.Flags,info.ExtraInfo))return 1;
         } catch (Exception ex) { Error?.Invoke(ex); }
-        return CallNextHookEx(keyboardHook, code, message, data);
+        return CallNextHookEx(0, code, message, data);
     }
     internal bool ProcessKeyboardMessage(int message,int vk,uint flags,nuint extraInfo)
     {
@@ -158,13 +161,16 @@ public sealed class GlobalHotkeyService : IDisposable
         if((flags&16)!=0&&extraInfo==AutoKeyService.InputTag)return false;
         bool down=message is 0x100 or 0x104,up=message is 0x101 or 0x105;
         if(!down&&!up)return false;
-        bool repeat=down&&pressed.Contains(vk);
-        if(down)pressed.Add(vk);else pressed.Remove(vk);
-        return ProcessKeyboardInput(new(vk,Modifiers(up?vk:-1,capture is not null?true:null,down?vk:-1),down,repeat));
+        lock(stateGate){
+            bool repeat=down&&pressed.Contains(vk);
+            if(down)pressed.Add(vk);else pressed.Remove(vk);
+            return ProcessKeyboardInput(new(vk,Modifiers(up?vk:-1,capture is not null?true:null,down?vk:-1),down,repeat));
+        }
     }
     // The native hook and off-screen regressions use this same dispatch path.
     // Focus is deliberately absent: configured hotkeys are global.
-    internal bool ProcessKeyboardInput(HotkeyInput input)
+    internal bool ProcessKeyboardInput(HotkeyInput input){lock(stateGate)return ProcessInput(input);}
+    private bool ProcessInput(HotkeyInput input)
     {
         int vk=input.VirtualKey,flags=input.Modifiers;
         if (capture is {} recorder) {
@@ -194,19 +200,23 @@ public sealed class GlobalHotkeyService : IDisposable
     }
     private nint Mouse(int code, nint message, nint data)
     {
-        if (code < 0) return CallNextHookEx(mouseHook, code, message, data);
+        // Moves are by far the most frequent input and can never be a hotkey.
+        if (code < 0 || message == 0x200) return CallNextHookEx(0, code, message, data);
         try {
-            var info = Marshal.PtrToStructure<MouseData>(data); if ((info.Flags & 1) != 0&&info.ExtraInfo==AutoKeyService.InputTag) return CallNextHookEx(mouseHook, code, message, data);
-            // The capture control receives pointer events through WPF. Never fire
-            // a sound/action while an assignment dialog is open.
-            if (capture is not null) return CallNextHookEx(mouseHook, code, message, data);
+            var info = Marshal.PtrToStructure<MouseData>(data); if ((info.Flags & 1) != 0&&info.ExtraInfo==AutoKeyService.InputTag) return CallNextHookEx(0, code, message, data);
             int msg = (int)message;
             int key = msg switch { 0x201 or 0x202 => 256, 0x204 or 0x205 => 257, 0x207 or 0x208 => 258, 0x20B or 0x20C => ((info.Data >> 16) & 0xffff) == 1 ? 259 : 260, 0x20A => (short)(info.Data >> 16) > 0 ? 261 : 262, _ => 0 };
             bool up = msg is 0x202 or 0x205 or 0x208 or 0x20C;
-            if (up) {ReleaseHeldActions(key,Modifiers());if (options.AutoStopOnRelease && playbackTriggers.Remove(key)) Triggered?.Invoke("stop"); }
-            else if (key != 0 && Dispatch(Prefix(Modifiers()) + KeyName(key), key) && options.SuppressMatchingKeys) return 1;
+            lock (stateGate) {
+                // The capture control receives pointer events through WPF. Never fire
+                // a sound/action while an assignment dialog is open.
+                if (capture is null) {
+                    if (up) {ReleaseHeldActions(key,Modifiers());if (options.AutoStopOnRelease && playbackTriggers.Remove(key)) Triggered?.Invoke("stop"); }
+                    else if (key != 0 && Dispatch(Prefix(Modifiers()) + KeyName(key), key) && options.SuppressMatchingKeys) return 1;
+                }
+            }
         } catch (Exception ex) { Error?.Invoke(ex); }
-        return CallNextHookEx(mouseHook, code, message, data);
+        return CallNextHookEx(0, code, message, data);
     }
     private bool CanDispatch(string action)=>capture is null&&(options.Enabled||action is "hotkeys-on" or "hotkeys-toggle" or "hotkeysEnable" or "hotkeysToggle");
     private bool Dispatch(string gesture, int key)
@@ -227,16 +237,14 @@ public sealed class GlobalHotkeyService : IDisposable
     }
     public void Dispose()
     {
-        ReleaseHeldActions();
-        if (keyboardHook != 0) { UnhookWindowsHookEx(keyboardHook); keyboardHook = 0; }
-        if (mouseHook != 0) { UnhookWindowsHookEx(mouseHook); mouseHook = 0; }
-        pressed.Clear(); playbackTriggers.Clear(); sequence = "";
+        LowLevelHookThread? stopping;
+        lock (hookGate) { stopping = hookThread; hookThread = null; }
+        // Wait outside stateGate: a callback in progress may still need it.
+        stopping?.Dispose();
+        lock (stateGate) { ReleaseHeldActions(); pressed.Clear(); playbackTriggers.Clear(); sequence = ""; }
     }
     [StructLayout(LayoutKind.Sequential)] private struct KeyboardData { public uint Key, Scan, Flags, Time; public nuint ExtraInfo; }
     [StructLayout(LayoutKind.Sequential)] private struct MouseData { public int X, Y; public uint Data, Flags, Time; public nuint ExtraInfo; }
-    [DllImport("user32.dll", SetLastError = true)] private static extern nint SetWindowsHookEx(int id, HookProc proc, nint module, uint thread);
-    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(nint hook);
     [DllImport("user32.dll")] private static extern nint CallNextHookEx(nint hook, int code, nint wParam, nint lParam);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] private static extern nint GetModuleHandle(string? module);
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
 }

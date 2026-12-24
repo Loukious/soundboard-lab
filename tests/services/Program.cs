@@ -278,7 +278,23 @@ try
     using var hotkeys = new GlobalHotkeyService();
     Throws<ArgumentException>(() => hotkeys.Configure([new("Ctrl+F1", "stop"), new("Control+F1", "pause")]), "Conflict rejection failed.");
     hotkeys.Configure([new("Ctrl+F1", "stop"), new("Ctrl+F1", "pause")], new() { ConflictPolicy = HotkeyConflictPolicy.LastWins }); checks++;
-    hotkeys.Start();Check(hotkeys.IsStarted,"Windows rejected low-level hook registration.");hotkeys.Stop();Check(!hotkeys.IsStarted,"Windows hooks were not released.");
+    hotkeys.Start();Check(hotkeys.IsStarted,"Windows rejected low-level hook registration.");
+    Check(hotkeys.HookThreadId is {} hookThread&&hookThread!=Environment.CurrentManagedThreadId,"Low-level hooks were installed on the calling thread, so a busy UI would freeze desktop input.");
+    int? firstHookThread=hotkeys.HookThreadId;hotkeys.Start();Check(hotkeys.HookThreadId==firstHookThread,"Starting twice installed a second pair of hooks.");
+    hotkeys.Stop();Check(!hotkeys.IsStarted,"Windows hooks were not released.");
+    for(int i=0;i<10;i++){hotkeys.Start();hotkeys.Stop();}
+    using(hotkeys.BeginCapture(_=>false))Check(hotkeys.IsStarted,"Recording a shortcut did not start the hooks.");
+    Check(!hotkeys.IsStarted,"Closing capture left hooks running that were previously stopped.");
+    using(var concurrent=new GlobalHotkeyService(_=>false)){
+        // The hook thread presses a held key while the UI keeps replacing bindings.
+        // Every push must be followed by exactly one release, in that order.
+        var order=new List<string>();concurrent.Triggered+=order.Add;
+        HotkeyBinding[] push=[new("F24","forwardingPush",ReleaseAction:"forward-release",Repeatable:false)];concurrent.Configure(push);
+        var input=Task.Run(()=>{for(int i=0;i<20000;i++){concurrent.ProcessKeyboardMessage(0x100,135,0,0);concurrent.ProcessKeyboardMessage(0x101,135,0,0);}});
+        while(!input.IsCompleted){concurrent.Configure(push);concurrent.ResolveAction("F24");concurrent.BlocksLocalShortcut("F24");}
+        await input;
+        Check(order.Count==40000&&order.Where((x,i)=>x!=(i%2==0?"forwardingPush":"forward-release")).Count()==0,"Rebinding hotkeys during input lost, repeated or reordered a push-to-forward release.");
+    }
     Check(AutoKeyService.ParseGesture("Ctrl+Alt+V").SequenceEqual([17, 18, 86]), "Push-to-talk parse failed.");
     Check(AutoKeyService.ParseGesture("Ctrl+Mouse4").SequenceEqual([17,259]),"Mouse push-to-talk parse failed.");
     Throws<ArgumentException>(() => AutoKeyService.ParseGesture("WheelUp"),"Wheel cannot be held for push-to-talk.");

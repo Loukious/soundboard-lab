@@ -15,6 +15,7 @@ internal sealed class HotkeyCaptureWindow : Window
     private readonly Func<string, HotkeyConflict> validate;
     private readonly Func<string, bool> confirm;
     private IDisposable? recording;
+    private volatile bool acceptsKeys;
     internal string Gesture => state.Gesture;
 
     internal HotkeyCaptureWindow(string initial, GlobalHotkeyService hotkeys, bool distinguishSides,
@@ -62,13 +63,22 @@ internal sealed class HotkeyCaptureWindow : Window
         captureButton.ContextMenu = null;
         Loaded += (_, _) => {
             captureButton.Focus();captureButton.SelectAll();
-            try { recording = hotkeys.BeginCapture(input => {
-                if (!IsActive || !captureButton.IsKeyboardFocusWithin) return false;
-                Record(input); return true;
-            }); } catch (Exception ex) { message.Text = ex.Message; }
+            UpdateAcceptsKeys();
+            try { recording = hotkeys.BeginCapture(CaptureInput); } catch (Exception ex) { message.Text = ex.Message; }
         };
-        Closed += (_, _) => { recording?.Dispose(); recording = null; };
+        Activated += (_, _) => UpdateAcceptsKeys(); Deactivated += (_, _) => UpdateAcceptsKeys();
+        captureButton.IsKeyboardFocusWithinChanged += (_, _) => UpdateAcceptsKeys();
+        Closed += (_, _) => { acceptsKeys = false; recording?.Dispose(); recording = null; };
     }
+    // Runs on the hook thread: it may only read the published focus state and
+    // queue the key, never touch controls or wait for them.
+    private bool CaptureInput(HotkeyInput input)
+    {
+        if (!acceptsKeys) return false;
+        Dispatcher.BeginInvoke(() => { if (recording is not null) Record(input); });
+        return true;
+    }
+    private void UpdateAcceptsKeys() => acceptsKeys = IsActive && captureButton.IsKeyboardFocusWithin;
     private static int ModifierFlags()
     {
         int flags = 0;
