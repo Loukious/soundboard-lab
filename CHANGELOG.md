@@ -6,6 +6,8 @@ use `v` followed by the app version; prereleases use a suffix such as `-rc.1`.
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-24
+
 ### Fixed
 
 - Stop the mouse and keyboard from freezing across Windows while the app is busy, by running the global hotkey hooks on their own thread instead of the UI thread.
