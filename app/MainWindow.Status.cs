@@ -22,7 +22,7 @@ public partial class MainWindow
         catch(Exception ex){result=new(false,0,0,0,0,ex.HResult,ex.Message);}
         if(closing||audio.IsForwarding||!endpoints.SequenceEqual(StatusEndpoints()))return;
         lastInjectionStatus=result;
-        MicStatus.Text=result.Connected?$"Mic ready · {microphonePeak:P0}":"Mic mixing needs setup";
+        MicStatus.Text=result.Connected?$"Mic ready · {microphoneMonitor.Peak:P0}":"Mic mixing needs setup";
         MicStatus.ToolTip=result.Message;
     }
 }

@@ -78,7 +78,7 @@ public partial class MainWindow
     private void RenderPlaybackCursor(object? sender,EventArgs e)
     {
         if(closing || !initialized || e is not RenderingEventArgs frame || frame.RenderingTime==lastRenderTime || (frame.RenderingTime-lastRenderTime).TotalSeconds + .0005 < 1d/Math.Clamp(Settings.CursorUpdatesPerSecond,15,144))return;
-        lastRenderTime=frame.RenderingTime;MicrophoneMeter.Value=microphonePeak;
+        lastRenderTime=frame.RenderingTime;MicrophoneMeter.Value=microphoneMonitor.Peak;
         UpdateSeekPlaybackState();
         var position=cursor.Update(audio.Position.TotalSeconds,audio.Duration.TotalSeconds,audio.IsPlaying,audio.TimelineVersion,frame.RenderingTime.TotalSeconds);
         if(!seekingWithMouse)SeekSlider.Value=position;

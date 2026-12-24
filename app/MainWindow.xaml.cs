@@ -43,10 +43,7 @@ public partial class MainWindow : Window
     private bool initialized, changingTree, closing, userStopped, hadPlayback, randomPlayback, playingFromHotkey, firstSoundPlayed;
     private ApplicationVolumeDucker? ducker;
     private bool changingHotbar;
-    private WasapiCapture? micMonitor;
-    private readonly List<WasapiCapture> extraMicMonitors=[];
-    private string? micMonitorDevice;
-    private float microphonePeak;
+    private readonly MicrophoneMonitor microphoneMonitor=new();
     private readonly Queue<string> messages = new();
     private readonly CancellationTokenSource lifetime = new();
     private CancellationTokenSource? playRequest;
@@ -91,7 +88,7 @@ public partial class MainWindow : Window
         CategoryTree.Drop+=(_,e)=>Guard(()=>{var node=VisualAncestor<TreeViewItem>(e.OriginalSource as DependencyObject);string target=(string?)node?.Tag??"";if(target=="*")target="";if(e.Data.GetData("CategoryPath") is string source){string next=(target.Length==0?"":target+"/")+source.Split('/').Last();library.RenameCategory(source,next);selectedCategory=next;e.Handled=true;}else if(e.Data.GetData("SoundEntryId") is Guid soundId && library.Document.Entries.FirstOrDefault(s=>s.Id==soundId) is {} moved){moved.Category=target;e.Handled=true;}RefreshLibrary();});
         view = CollectionViewSource.GetDefaultView(library.Document.Entries);
         view.Filter = FilterEntry; SoundGrid.ItemsSource = view;
-        library.Changed += (_, _) => Dispatcher.BeginInvoke(RefreshLibrary);
+        library.Changed += (_, _) => QueueLibraryRefresh();
         library.PlaybackStatisticsChanged += (_, _) => QueuePlaybackStatisticsRefresh();
         audio.Progress += (_, progress) => Dispatcher.BeginInvoke(() => UpdatePlayback(progress));
         audio.Error += (_, error) => Dispatcher.BeginInvoke(() => { Log(error.Message); autoKeys.EndPlayback();if(error.Message.StartsWith("Audio forwarding")){forwardingError=error.Message;ForwardingStateChanged?.Invoke();} });
@@ -155,6 +152,14 @@ public partial class MainWindow : Window
         LibraryCount.Text = $"{library.Document.Entries.Count} sounds · {library.Document.Entries.Sum(x => x.PlayCount)} plays";
         RecentLibraries.IsEnabled=Settings.RecentLists.Any(File.Exists);RecentLibraries.Items.Clear(); foreach (string path in Settings.RecentLists.Where(File.Exists)) { var item = new MenuItem { Header = Path.GetFileName(path), ToolTip = path }; item.Click += (_, _) => Guard(() => library.Load(path)); RecentLibraries.Items.Add(item); }
         RefreshCategories(); RefreshHotbar(); ConfigureHotkeys(); UpdateCategoryInformation();
+    }
+    private bool libraryRefreshQueued;
+    private void QueueLibraryRefresh()
+    {
+        // A refresh rebuilds every visible row. Consecutive edits share one.
+        if(libraryRefreshQueued||closing)return;
+        libraryRefreshQueued=true;
+        Dispatcher.BeginInvoke(()=>{libraryRefreshQueued=false;RefreshLibrary();});
     }
     private bool playbackStatisticsRefreshQueued;
     private void QueuePlaybackStatisticsRefresh()
@@ -239,41 +244,53 @@ public partial class MainWindow : Window
     private async Task AddPathsAsync(IEnumerable<string> paths)
     {
         var extensions = new HashSet<string>([".wav", ".mp3", ".flac", ".ogg", ".opus", ".aac", ".m4a", ".wma", ".aiff", ".aif", ".mp4"], StringComparer.OrdinalIgnoreCase);
-        var files = new List<string>();
-        foreach (var path in paths)
+        string category = selectedCategory == "*" ? "" : selectedCategory; string[] requested = paths.ToArray();
+        var files = await Task.Run(() =>
         {
-            if (Directory.Exists(path)) files.AddRange(Directory.EnumerateFiles(path, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Where(f => extensions.Contains(Path.GetExtension(f))));
-            else if (extensions.Contains(Path.GetExtension(path))) files.Add(path);
-        }
-        var added = library.AddFiles(files, selectedCategory == "*" ? "" : selectedCategory);
+            var found = new List<string>();
+            foreach (var path in requested)
+            {
+                if (Directory.Exists(path)) found.AddRange(Directory.EnumerateFiles(path, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true }).Where(f => extensions.Contains(Path.GetExtension(f))));
+                else if (extensions.Contains(Path.GetExtension(path))) found.Add(path);
+            }
+            return found;
+        });
+        if (closing) return;
+        var added = library.AddFiles(files, category);
         Log($"Added {added.Count} sounds.");
+        // Every library edit rewrites the recovery file and refreshes the list, so
+        // apply details together, at most once a second while a folder is analyzed.
+        var details = new List<Action>(); long lastApplied = Environment.TickCount64;
+        void ApplyDetails()
+        {
+            if (details.Count == 0) return;
+            library.UpdateEntries(() => { foreach (var apply in details) apply(); });
+            details.Clear(); lastApplied = Environment.TickCount64;
+        }
         foreach (var entry in added)
         {
-            try { var analysis = await AudioFiles.AnalyzeAsync(entry.FilePath, 64, lifetime.Token); entry.DurationSeconds = analysis.Duration.TotalSeconds; }
+            double? duration = null;
+            try { duration = (await AudioFiles.AnalyzeAsync(entry.FilePath, 64, lifetime.Token)).Duration.TotalSeconds; }
             catch (Exception ex) { Log($"{entry.Title}: {ex.Message}"); }
-            var metadata = FileMetadata.Read(entry.FilePath);entry.MetadataTitle=metadata.Title??"";entry.Artist=metadata.Artist; if (!string.IsNullOrWhiteSpace(metadata.Title)) entry.Title = metadata.Title; if (!string.IsNullOrWhiteSpace(metadata.Tags)) entry.Tags = metadata.Tags;
+            var metadata = await FileMetadata.ReadAsync(entry.FilePath); if (closing) return;
+            details.Add(() =>
+            {
+                if (duration is { } seconds) entry.DurationSeconds = seconds;
+                entry.MetadataTitle = metadata.Title; entry.Artist = metadata.Artist;
+                if (!string.IsNullOrWhiteSpace(metadata.Title)) entry.Title = metadata.Title;
+                if (!string.IsNullOrWhiteSpace(metadata.Tags)) entry.Tags = metadata.Tags;
+            });
+            if (Environment.TickCount64 - lastApplied >= 1000) ApplyDetails();
         }
+        ApplyDetails();
     }
     private async Task EnsureMicrophoneActiveAsync()
     {
-        string? desired = NullIfEmpty(Settings.CaptureDeviceId);
-        if (micMonitor is not null && micMonitorDevice == desired) return;
-        StopMicMonitor();
-        using var enumerator = new MMDeviceEnumerator();
-        using var device = desired is null ? enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, Role.Communications) : enumerator.GetDevice(desired);
-        micMonitor = new WasapiCapture(device, true, 30); micMonitorDevice = desired;
-        micMonitor.DataAvailable += (_, data) =>
-        {
-            if (micMonitor?.WaveFormat.Encoding is WaveFormatEncoding.IeeeFloat or WaveFormatEncoding.Extensible && micMonitor.WaveFormat.BitsPerSample == 32)
-            { float peak = 0; for (int i = 0; i + 4 <= data.BytesRecorded; i += 4) peak = Math.Max(peak, Math.Abs(BitConverter.ToSingle(data.Buffer, i))); microphonePeak = peak; }
-        };
-        micMonitor.StartRecording();
-        foreach(string id in Settings.CaptureDeviceIds.Where(x=>x!=device.ID).Distinct()){
-            using var extraDevice=enumerator.GetDevice(id);var extra=new WasapiCapture(extraDevice,true,30);extraMicMonitors.Add(extra);extra.StartRecording();
-        }
-        for (int i = 0; i < 20 && !audio.GetInjectionStatus().Connected; i++) await Task.Delay(50);
+        if (!await microphoneMonitor.EnsureAsync(NullIfEmpty(Settings.CaptureDeviceId), Settings.CaptureDeviceIds.ToArray())) return;
+        // The first status query also opens the native mixer, so poll off the UI thread.
+        await Task.Run(async () => { for (int i = 0; i < 20 && !lifetime.IsCancellationRequested && !audio.GetInjectionStatus().Connected; i++) await Task.Delay(50); });
     }
-    private void StopMicMonitor() {foreach(var monitor in extraMicMonitors){monitor.StopRecording();monitor.Dispose();}extraMicMonitors.Clear();microphonePeak=0; if (micMonitor is null) return; micMonitor.StopRecording(); micMonitor.Dispose(); micMonitor = null; micMonitorDevice = null; }
+    private Task StopMicMonitorAsync() => microphoneMonitor.StopAsync();
     private async Task<bool> PlayEntryAsync(SoundEntry entry, PlaybackDestination? forced = null, bool fromHotkey=false)
     {
         var target=forced??Destination;
@@ -494,10 +511,10 @@ public partial class MainWindow : Window
     private void Recorder_Click(object sender, RoutedEventArgs e) => new RecorderWindow(audio, Settings, stateDirectory, Notify,async(source,seconds)=>await StartRecordingAsync(source,seconds)) { Owner = this }.Show();
     private void Editor_Click(object sender, RoutedEventArgs e) { if (Selected is { } external && Settings.UseExternalEditor) { Guard(()=>LaunchExternalEditor(external.FilePath)); return; } if (Selected is { } entry) new EditorWindow(entry.FilePath, async path => {await AddPathsAsync([path]);if(string.Equals(path,entry.FilePath,StringComparison.OrdinalIgnoreCase)){entry.DurationSeconds=(await AudioFiles.AnalyzeAsync(path)).Duration.TotalSeconds;RefreshLibrary();}}, Settings) { Owner = this }.Show(); }
     private void Tts_Click(object sender, RoutedEventArgs e) => new SpeechWindow(AddGeneratedSoundAsync, stateDirectory, Settings) { Owner = this }.Show();
-    private async Task ApplySettingsAsync() { await StopForwardingAsync();await StopAsync(); StopMicMonitor(); audio.SelectDevices(NullIfEmpty(Settings.CaptureDeviceId),NullIfEmpty(Settings.RenderDeviceId),Settings.CaptureDeviceIds,Settings.DeviceBoosts); audio.MicrophoneGain=(float)Settings.MicrophoneGain;audio.ClipVolume=(float)Settings.ClipVolume;DestinationBox.SelectedIndex=Settings.DefaultPlaybackMode switch {"Speakers"=>1,"Microphone"=>2,_=>0}; ConfigureAutoKeys();AutoKeysBox.IsChecked=Settings.AutoKeysEnabled;double speakers=Settings.SpeakerVolume,clips=Settings.ClipVolume;SpeakerSlider.Value=Settings.LinearVolumeSlider?speakers:Math.Sqrt(speakers);ClipSlider.Value=Settings.LinearVolumeSlider?clips:Math.Sqrt(2*clips);HotkeysBox.IsChecked=Settings.HotkeysEnabled;BlockVoiceBox.IsChecked=Settings.BlockVoice;ConfigureHotkeys();RefreshLibrary();ApplyInterfaceSettings();ApplyStartupSetting(); }
+    private async Task ApplySettingsAsync() { await StopForwardingAsync();await StopAsync(); await StopMicMonitorAsync(); audio.SelectDevices(NullIfEmpty(Settings.CaptureDeviceId),NullIfEmpty(Settings.RenderDeviceId),Settings.CaptureDeviceIds,Settings.DeviceBoosts); audio.MicrophoneGain=(float)Settings.MicrophoneGain;audio.ClipVolume=(float)Settings.ClipVolume;DestinationBox.SelectedIndex=Settings.DefaultPlaybackMode switch {"Speakers"=>1,"Microphone"=>2,_=>0}; ConfigureAutoKeys();AutoKeysBox.IsChecked=Settings.AutoKeysEnabled;double speakers=Settings.SpeakerVolume,clips=Settings.ClipVolume;SpeakerSlider.Value=Settings.LinearVolumeSlider?speakers:Math.Sqrt(speakers);ClipSlider.Value=Settings.LinearVolumeSlider?clips:Math.Sqrt(2*clips);HotkeysBox.IsChecked=Settings.HotkeysEnabled;BlockVoiceBox.IsChecked=Settings.BlockVoice;ConfigureHotkeys();RefreshLibrary();ApplyInterfaceSettings();ApplyStartupSetting(); }
     private void Settings_Click(object sender, RoutedEventArgs e) => new SettingsWindow(this,audio,preferenceStore,ApplySettingsAsync){Owner=this}.ShowDialog();
     private void HotkeyOverview_Click(object sender,RoutedEventArgs e)=>ShowText("Hotkey overview",string.Join("\n",hotkeys.Bindings.OrderBy(x=>x.Gesture).Select(x=>x.Gesture+" → "+x.Action)));
-    private void MicrophoneSetup_Click(object sender, RoutedEventArgs e) => new MicrophoneSetupWindow(audio, Settings, async () => { StopMicMonitor(); await EnsureMicrophoneActiveAsync(); RefreshStatus(); }) { Owner = this }.ShowDialog();
+    private void MicrophoneSetup_Click(object sender, RoutedEventArgs e) => new MicrophoneSetupWindow(audio, Settings, async () => { await StopMicMonitorAsync(); await EnsureMicrophoneActiveAsync(); RefreshStatus(); }) { Owner = this }.ShowDialog();
     internal void OpenMicrophoneSetup()=>MicrophoneSetup_Click(this,new());
     private void MeasureVoice_Click(object sender,RoutedEventArgs e)
     {
@@ -588,7 +605,7 @@ public partial class MainWindow : Window
         if (closing) return;
         if(Settings.MinimizeInsteadOfClose&&!exitRequested&&!arguments.Contains("--smoke-test")){e.Cancel=true;MinimizeWindow();return;}
         e.Cancel = true; closing = true;CancelStatusMenu();tray?.Dispose();
-        try { CompositionTarget.Rendering -= RenderPlaybackCursor; lifetime.Cancel(); statusTimer.Stop(); saveTimer.Stop(); await forwardingController.StopAsync();hotkeys.Dispose(); remote.Dispose(); await StopAsync(); StopMicMonitor(); await audio.StopRecordingAsync(); audio.Dispose(); notifications.Dispose();DisposeApplicationVolume(); autoKeys.Dispose(); preferenceStore.Save(); library.Dispose(); http.Dispose(); lifetime.Dispose(); }
+        try { CompositionTarget.Rendering -= RenderPlaybackCursor; lifetime.Cancel(); statusTimer.Stop(); saveTimer.Stop(); await forwardingController.StopAsync();hotkeys.Dispose(); remote.Dispose(); await StopAsync(); await StopMicMonitorAsync(); await audio.StopRecordingAsync(); audio.Dispose(); notifications.Dispose();DisposeApplicationVolume(); autoKeys.Dispose(); preferenceStore.Save(); library.Dispose(); http.Dispose(); lifetime.Dispose(); }
         catch (Exception ex) { File.AppendAllText(Path.Combine(stateDirectory, "errors.log"), ex + "\n"); }
         _ = Dispatcher.BeginInvoke(Close);
     }

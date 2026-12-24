@@ -84,16 +84,16 @@ public partial class MainWindow
     {
         if(audio.IsRecording)throw new InvalidOperationException("Stop recording before changing recording-device configuration.");
         await StopForwardingAsync();
-        await StopAsync();StopMicMonitor();
+        await StopAsync();await StopMicMonitorAsync();
         string[] ids=selection.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();if(ids.Length==0)throw new ArgumentException("Check at least one recording device.");
-        await DeviceSetupClient.RunAsync(new("configure",ids,repair));StopMicMonitor();
+        await DeviceSetupClient.RunAsync(new("configure",ids,repair));await StopMicMonitorAsync();
     }
-    internal async Task RestartWindowsAudioAsync(){await StopForwardingAsync();StopMicMonitor();await DeviceSetupClient.RunAsync(new("restart",[]));RefreshStatus();}
+    internal async Task RestartWindowsAudioAsync(){await StopForwardingAsync();await StopMicMonitorAsync();await DeviceSetupClient.RunAsync(new("restart",[]));RefreshStatus();}
     internal async Task ChangeCaptureSetupModeAsync(string endpoint,string slot)
     {
         if(slot is not ("PostMix" or "Stream" or "Mode" or "Endpoint"))throw new ArgumentException("Invalid setup mode.");
         if(audio.IsRecording)throw new InvalidOperationException("Stop recording before changing recording-device configuration.");
-        await StopForwardingAsync();await StopAsync();StopMicMonitor();
+        await StopForwardingAsync();await StopAsync();await StopMicMonitorAsync();
         await DeviceSetupClient.RunAsync(new("install",[endpoint],true,slot));
     }
     private void ApplyStartupSetting()

@@ -113,6 +113,8 @@ public sealed class LibraryStore : IDisposable
         fileMoves.Add((previous,next));fileMoves.Add((next,previous));
         Batch(()=>{foreach(var sound in Document.Entries.Where(s=>string.Equals(s.FilePath,previous,StringComparison.OrdinalIgnoreCase))) sound.FilePath=next;entry.Title=Path.GetFileNameWithoutExtension(next);});
     }
+    // Groups property changes into one undo step, recovery write and notification.
+    public void UpdateEntries(Action update) => Batch(update);
     public void AddCategory(string name) => Batch(() => AddCategoryCore(name));
     public void RenameCategory(string oldName,string newName)=>Batch(()=>RenameCategoryCore(oldName,newName));
     private void RenameCategoryCore(string oldName,string newName) {

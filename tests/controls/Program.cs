@@ -75,6 +75,9 @@ internal static class Program
             await CheckStableSoundHotkeys(window,library,sound,temp,!layoutOnly);
             await CheckPreferenceResponsiveness(window);
             await CheckMenuResponsiveness(window);
+            await CheckMicrophoneMonitor();
+            await CheckAddingFiles(window,library,temp);
+            await CheckHotkeyCaptureHandoff(window);
             if(preferenceDevices){int callerThread=Environment.CurrentManagedThreadId,workerThread=0;var clock=System.Diagnostics.Stopwatch.StartNew();var discovered=await Task.Run(()=>{workerThread=Environment.CurrentManagedThreadId;return PreferenceDeviceSnapshot.Read(CancellationToken.None);});Check(workerThread!=callerThread&&discovered.Devices.All(x=>!string.IsNullOrWhiteSpace(x.Id)),"the actual read-only Windows device snapshot completes on its own background thread");Console.WriteLine($"Background device discovery: {clock.Elapsed.TotalMilliseconds:F1} ms for {discovered.Devices.Length} endpoints. No audio stream or volume change.");}
             if(layoutOnly){CheckHotkeyEditor(window,library,sound);CheckMenusAndSpecialHotkeys(window);await CheckPreferencePages(window,temp);Console.WriteLine($"PASS {checks} headless WPF layout checks. No capture, rendering, window activation or OS input.");return;}
             int frameworkDoubleClicks=0;var frameworkControl=new Control();frameworkControl.MouseDoubleClick+=(_,_)=>frameworkDoubleClicks++;
@@ -216,6 +219,62 @@ internal static class Program
             Check(ReferenceEquals(dragged,sound)&&Move() is null,"an intentional row drag still resolves its pressed sound and is consumed only once");
             Check(!window.IsVisible&&!window.IsActive,"resize regression checks use routed events without showing windows, capturing the mouse or sending desktop input");
         }finally{first.Column.Width=originalWidth;Invoke(window,"TakeSoundDrag",new Point(),MouseButtonState.Released);Layout();}
+    }
+    private sealed class FakeCapture(Action dispose):IDisposable{public void Dispose()=>dispose();}
+    private static async Task CheckAddingFiles(MainWindow window,LibraryStore library,string temp)
+    {
+        string folder=Path.Combine(temp,"dropped");Directory.CreateDirectory(folder);
+        for(int i=0;i<3;i++)AudioFiles.WriteWav(Path.Combine(folder,$"dropped{i}.wav"),new float[96000]);
+        File.WriteAllText(Path.Combine(folder,"notes.txt"),"not audio");
+        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+        int before=library.Document.Entries.Count,changes=0;EventHandler count=(_,_)=>changes++;library.Changed+=count;
+        try{await (Task)Invoke(window,"AddPathsAsync",(object)new[]{folder})!;}finally{library.Changed-=count;}
+        var added=library.Document.Entries.Skip(before).ToArray();
+        Check(added.Length==3&&added.All(x=>Math.Abs(x.DurationSeconds-1)<.01),"dropping a folder adds its audio files with their durations");
+        Check(changes is >=2 and <6,"details of dropped files are saved together instead of once per property: "+changes);
+        await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+        library.Remove(added);await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+        Check(library.Document.Entries.Count==before,"dropped files can be removed again");
+    }
+    private static async Task CheckMicrophoneMonitor()
+    {
+        int caller=Environment.CurrentManagedThreadId;var log=new List<string>();var workers=new HashSet<int>();bool fail=false;
+        var entered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);using var release=new ManualResetEventSlim();
+        var monitor=new MicrophoneMonitor((device,_,peak)=>{
+            lock(log){workers.Add(Environment.CurrentManagedThreadId);log.Add("open "+device);}
+            entered.TrySetResult();release.Wait(5000);if(fail)throw new InvalidOperationException("fixture failure");
+            peak(.5f);return [new FakeCapture(()=>{lock(log){workers.Add(Environment.CurrentManagedThreadId);log.Add("close "+device);}})];
+        });
+        var clock=System.Diagnostics.Stopwatch.StartNew();var opening=monitor.EnsureAsync("a",[]);var duplicate=monitor.EnsureAsync("a",[]);var stopping=monitor.StopAsync();
+        Check(clock.ElapsedMilliseconds<1000&&!opening.IsCompleted,"opening a held microphone returns immediately to the UI");
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));release.Set();
+        Check(await opening&&!await duplicate,"repeated requests for the same microphone share one capture");await stopping;
+        Check(log.SequenceEqual(["open a","close a"])&&monitor.Peak==0&&!workers.Contains(caller),"stopping during startup closes the microphone afterwards, on a worker thread");
+        await monitor.EnsureAsync("a",[]);Check(monitor.Peak==.5f,"microphone level updates reach the meter");
+        await monitor.EnsureAsync("b",[]);Check(log.TakeLast(2).SequenceEqual(["close a","open b"]),"changing microphones closes the previous device first");
+        await monitor.StopAsync();fail=true;
+        try{await monitor.EnsureAsync("c",[]);Check(false,"a microphone startup failure was hidden");}catch(InvalidOperationException){}
+        fail=false;Check(await monitor.EnsureAsync("c",[]),"a failed microphone can be opened again");await monitor.StopAsync();
+    }
+    private static async Task CheckHotkeyCaptureHandoff(MainWindow window)
+    {
+        using var hooks=new GlobalHotkeyService(_=>false);
+        var dialog=new HotkeyCaptureWindow("",hooks,false,_=>default,_=>false);
+        try{
+            // Loaded normally installs OS hooks. Attach the same handler without
+            // them, then deliver keys from another thread as the hook thread does.
+            var lease=hooks.BeginCapture(input=>(bool)Invoke(dialog,"CaptureInput",input)!,installHooks:false);
+            typeof(HotkeyCaptureWindow).GetField("recording",Private)!.SetValue(dialog,lease);
+            Check(!await Task.Run(()=>hooks.ProcessKeyboardMessage(0x100,75,0,0)),"an unfocused hotkey editor lets keys through to other applications");
+            await Task.Run(()=>hooks.ProcessKeyboardMessage(0x101,75,0,0));
+            typeof(HotkeyCaptureWindow).GetField("acceptsKeys",Private)!.SetValue(dialog,true);
+            // Wait synchronously: this fails if capture needs the blocked UI thread.
+            var press=Task.Run(()=>hooks.ProcessKeyboardMessage(0x100,75,0,0));
+            Check(press.Wait(3000)&&press.Result,"recording a key does not wait for the UI thread");
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            Check(dialog.Gesture=="K"&&!hooks.IsStarted&&!dialog.IsVisible,"a key recorded on the hook thread appears in the hotkey editor");
+        }finally{dialog.Close();}
+        Check(!window.IsActive,"hotkey capture checks do not activate the application");
     }
     private static async Task CheckMenuResponsiveness(MainWindow window)
     {

@@ -6,6 +6,12 @@ use `v` followed by the app version; prereleases use a suffix such as `-rc.1`.
 
 ## [Unreleased]
 
+### Fixed
+
+- Stop the mouse and keyboard from freezing across Windows while the app is busy, by running the global hotkey hooks on their own thread instead of the UI thread.
+- Open and close microphones, scan dropped folders and read audio file tags in the background, so they no longer block the window.
+- Save and display the details of added files together instead of rewriting the library and rebuilding the list up to three times per file.
+
 ## [0.1.6] - 2026-11-09
 
 ### Fixed

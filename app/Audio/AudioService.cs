@@ -29,8 +29,11 @@ public sealed partial class AudioService : IDisposable
     private int submittedFrames, baseFrame, requestedSeek = -1;
     private int timelineVersion;
     private bool paused, playing, disposed;
-    private bool nativeOpened=>nativeClients.Count>0;
-    private readonly List<NativeAudioClient> nativeClients=[];
+    private bool nativeOpened=>nativeClients.Length>0;
+    // Replaced as a whole under nativeGate: playback, forwarding and UI threads
+    // enumerate it while another thread may be opening or closing the mixer.
+    private volatile NativeAudioClient[] nativeClients=[];
+    private readonly object nativeGate=new();
     private string[] captureIds=[];
     private Dictionary<string,double> deviceBoosts=[];
     private float speakerVolume = 1, clipVolume = 1, microphoneGain = 1;
@@ -67,8 +70,7 @@ public sealed partial class AudioService : IDisposable
     public void SelectDevices(string? captureId, string? renderId,IEnumerable<string>? selectedCaptures=null,IReadOnlyDictionary<string,double>? boosts=null)
     {
         if (playing || IsRecording || IsForwarding) throw new InvalidOperationException("Stop playback, recording and forwarding before changing devices.");
-        CloseNativeClients();
-        inputId = captureId; outputId = renderId;captureIds=selectedCaptures?.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()??[];deviceBoosts=boosts?.ToDictionary(x=>x.Key,x=>x.Value)??[];
+        lock(nativeGate){CloseNativeClients();inputId = captureId; outputId = renderId;captureIds=selectedCaptures?.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()??[];}deviceBoosts=boosts?.ToDictionary(x=>x.Key,x=>x.Value)??[];
     }
     internal MMDevice GetInputDevice()
     {
@@ -83,13 +85,20 @@ public sealed partial class AudioService : IDisposable
     {
         try
         {
-            if (!nativeOpened)
-            {
-                using var device=GetInputDevice();var ids=captureIds.Length>0?captureIds:[device.ID];
-                try{foreach(string id in ids)nativeClients.Add(new(id));}catch{CloseNativeClients();throw;}
-                UpdateControls();
+            NativeAudioClient[] clients;bool opened=false;
+            lock(nativeGate){
+                ObjectDisposedException.ThrowIf(disposed,this);
+                if (!nativeOpened)
+                {
+                    using var device=GetInputDevice();var ids=captureIds.Length>0?captureIds:[device.ID];
+                    var opening=new List<NativeAudioClient>();
+                    try{foreach(string id in ids)opening.Add(new(id));}catch{foreach(var client in opening)client.Dispose();throw;}
+                    nativeClients=opening.ToArray();opened=true;
+                }
+                clients=nativeClients;
             }
-            var states=nativeClients.Select(x=>x.Status).ToArray();bool connected=states.All(x=>x.Connected!=0&&x.ActiveConsumers>0);
+            if(opened)UpdateControls();
+            var states=clients.Select(x=>x.Status).ToArray();bool connected=states.All(x=>x.Connected!=0&&x.ActiveConsumers>0);
             return new(connected,states[0].SampleRate,states[0].Channels,states.Max(x=>x.QueuedFrames),states.Sum(x=>x.ActiveConsumers),states.Select(x=>x.LastError).FirstOrDefault(x=>x!=0),connected?"Microphone mixing is ready.":"Microphone mixing is waiting for a selected device. Reopen your recording app or run the microphone test.");
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or COMException or InvalidOperationException)
@@ -298,7 +307,7 @@ public sealed partial class AudioService : IDisposable
     private int NativeQueued()=>forwarding is {} session?session.Mixer.PendingClipFrames(NativeTransportQueued()):NativeTransportQueued();
     private void StopNativeTransport(){foreach(var client in nativeClients)client.Stop();}
     private void StopNativeClients(){forwarding?.Mixer.ResetClip();StopNativeTransport();}
-    private void CloseNativeClients(){foreach(var client in nativeClients)client.Dispose();nativeClients.Clear();}
+    private void CloseNativeClients(){lock(nativeGate){var closing=nativeClients;nativeClients=[];foreach(var client in closing)client.Dispose();}}
     private int PushNativeClients(float[] data,int count)=>forwarding is {} session?session.Mixer.QueueClip(data,count):PushNativeTransport(data,count);
     private int PushNativeTransport(float[] data,int count){int accepted=Math.Min(count,Math.Max(0,192000-NativeTransportQueued()));foreach(var client in nativeClients){int written=client.Push(data,accepted);if(written!=accepted)throw new InvalidOperationException("A recording device could not accept synchronized audio.");}return accepted;}
     private int CurrentFrame()

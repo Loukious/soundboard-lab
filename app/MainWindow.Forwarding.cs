@@ -21,8 +21,8 @@ public partial class MainWindow
                 await EnsureMicrophoneActiveAsync();token.ThrowIfCancellationRequested();
                 audio.ForwardingVolume=request.Volume;audio.ForwardingMuteVoice=request.MuteVoice;
                 await audio.StartForwardingAsync(request.ProcessId,request.WholePc,request.Label,token);
-            }catch{if(!Settings.ShowMicrophoneLevel)StopMicMonitor();throw;}
-        },async()=>{await audio.StopForwardingAsync();await StopAsync();if(!Settings.ShowMicrophoneLevel)StopMicMonitor();});
+            }catch{if(!Settings.ShowMicrophoneLevel)await StopMicMonitorAsync();throw;}
+        },async()=>{await audio.StopForwardingAsync();await StopAsync();if(!Settings.ShowMicrophoneLevel)await StopMicMonitorAsync();});
         forwardingController.Changed+=()=>ForwardingStateChanged?.Invoke();
         audio.ForwardingChanged+=(_,_)=>Dispatcher.BeginInvoke(async()=>{
             if(!audio.IsForwarding&&forwardingController.Desired){await forwardingController.StopAsync();}
